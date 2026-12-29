@@ -1,0 +1,100 @@
+// Prisma schema for Sistem Waktu Ganti Guru (Substitute Teacher Scheduling)
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Teacher {
+  id        String   @id @default(cuid())
+  name      String   @unique
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  slots     ScheduleSlot[]
+  absences  AbsenceRecord[]
+  substituteAssignments SubstituteAssignment[] @relation("SubstituteAssignments")
+
+  @@index([name])
+}
+
+model ScheduleSlot {
+  id        String   @id @default(cuid())
+  teacherId String
+  teacher   Teacher  @relation(fields: [teacherId], references: [id], onDelete: Cascade)
+
+  day       String   // ISNIN, SELASA, RABU, KHAMIS, JUMAAT
+  slot      Int      // 1..12
+  type      String   // 'class' | 'assembly' | 'break' | 'free'
+  subject   String?
+  className String?
+
+  // For multi-slot blocks (e.g., 2-3 periods of the same subject):
+  // - For the START of a multi-slot block: blockStartSlot = slot (same as `slot`)
+  // - For CONTINUATION slots: blockStartSlot = the starting slot of the block
+  // - For single-slot classes: blockStartSlot = slot (its own block of 1)
+  // - For free/assembly/break: blockStartSlot = null
+  blockStartSlot Int?
+
+  createdAt DateTime @default(now())
+
+  @@unique([teacherId, day, slot])
+  @@index([day, slot])
+  @@index([teacherId, day])
+  @@index([teacherId, day, blockStartSlot])
+}
+
+model AbsenceRecord {
+  id        String   @id @default(cuid())
+  teacherId String
+  teacher   Teacher  @relation(fields: [teacherId], references: [id], onDelete: Cascade)
+
+  date      DateTime // the calendar date the teacher is absent
+  day       String   // denormalized: ISNIN, SELASA, ...
+  reason    String?
+  status    String   @default("ACTIVE") // ACTIVE | RESOLVED
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  assignments SubstituteAssignment[]
+
+  @@index([date])
+  @@index([teacherId, date])
+}
+
+model SubstituteAssignment {
+  id        String   @id @default(cuid())
+
+  absenceId String
+  absence   AbsenceRecord @relation(fields: [absenceId], references: [id], onDelete: Cascade)
+
+  // For multi-slot blocks, this is the STARTING slot of the block.
+  // For single-slot classes, this is the slot itself.
+  slot        Int
+  // The ENDING slot of the block (>= slot). For single-slot, slotEnd = slot.
+  slotEnd     Int
+  subject     String
+  className   String
+
+  substituteTeacherId String?
+  substituteTeacher   Teacher?  @relation("SubstituteAssignments", fields: [substituteTeacherId], references: [id], onDelete: SetNull)
+
+  note      String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([absenceId, slot])
+  @@index([absenceId])
+  @@index([substituteTeacherId])
+}
+
+model AppMeta {
+  id        String   @id @default(cuid())
+  key       String   @unique
+  value     String
+  updatedAt DateTime @updatedAt
+}
