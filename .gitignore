@@ -1,0 +1,20 @@
+# Dependensi
+node_modules/
+
+# Build
+.next/
+out/
+
+# Env (JANGAN commit)
+.env
+.env.local
+.env.production
+
+# Sistem
+.DS_Store
+*.log
+.vercel
+
+# Pangkalan data tempatan
+db/
+*.db
