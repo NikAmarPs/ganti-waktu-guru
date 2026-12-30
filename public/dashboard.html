@@ -392,7 +392,7 @@
             <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M3 10h18M8 2v4M16 2v4"/></svg>
             <input type="date" id="dateInput" value="2026-10-26">
           </div>
-          <div class="search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg><input type="text" placeholder="Cari guru / kelas…"></div>
+          <div class="search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg><input type="search" id="panelSearch" placeholder="Cari guru…" aria-label="Cari guru"></div>
           <div class="avatar" id="avatar" title="Pentadbir">PA</div>
         </div>
       </div>
@@ -527,7 +527,9 @@ let toastT;
 function toast(msg){const t=document.getElementById('toast');t.textContent=msg;t.style.opacity='1';t.style.transform='translateX(-50%) translateY(0)';clearTimeout(toastT);toastT=setTimeout(()=>{t.style.opacity='0';t.style.transform='translateX(-50%) translateY(20px)';},2400);}
 
 // ---------- state ----------
-let state={view:'dashboard',date:'2026-10-26'};
+const TODAY=new Date().toLocaleDateString('en-CA',{timeZone:'Asia/Kuala_Lumpur'});
+let state={view:'dashboard',date:TODAY};
+document.getElementById('dateInput').value=TODAY;
 let schedTeacherId=DATA.teachers[0].id;
 let schedMode='harian';
 let schedDay='ALL';
@@ -1073,6 +1075,19 @@ document.querySelectorAll('.nav-btn[data-view]').forEach(b=>b.addEventListener('
 document.getElementById('dateInput').addEventListener('change',e=>setDate(e.target.value));
 document.getElementById('tabAktif').onclick=()=>{document.getElementById('tabAktif').classList.add('active');document.getElementById('tabTH').classList.remove('active');renderGuruList();};
 document.getElementById('tabTH').onclick=()=>{document.getElementById('tabTH').classList.add('active');document.getElementById('tabAktif').classList.remove('active');renderGuruListTH();};
+function applyPanelSearch(){
+  const q=document.getElementById('panelSearch').value.trim().toUpperCase();
+  ['guruList','guruHadirList'].forEach(id=>{
+    const list=document.getElementById(id);
+    if(!list)return;
+    list.querySelectorAll('.guru-row').forEach(r=>{
+      const name=(r.querySelector('.g-name')?.textContent||'').toUpperCase();
+      r.style.display=!q||name.includes(q)?'':'none';
+    });
+  });
+}
+document.getElementById('panelSearch').addEventListener('input',applyPanelSearch);
+['guruList','guruHadirList'].forEach(id=>{const list=document.getElementById(id);if(list)new MutationObserver(applyPanelSearch).observe(list,{childList:true});});
 setView('dashboard');
 // Muat data langsung dari pelayan (jika dilayan dari Next.js)
 loadIfServer();
