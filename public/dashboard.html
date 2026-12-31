@@ -167,7 +167,7 @@
     #printArea th,#printArea td{border:1px solid #000;padding:5px 6px;text-align:left}
     #printArea th{background:#eee}
     .lh{display:flex;align-items:center;gap:16px;border-bottom:2px solid #000;padding-bottom:10px}
-    .lh .logo{width:64px;height:64px;border:1px solid #999;border-radius:8px;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:11px;text-align:center}
+    .lh .logo{width:76px;height:76px;object-fit:contain;display:block;flex:0 0 76px;border:0;border-radius:0}
     .lh .lhc{flex:1;text-align:center}
     .lh .lhc h1{margin:0;font-size:15px;text-transform:uppercase}
     .lh .lhc p{margin:2px 0;font-size:10px}
@@ -761,7 +761,7 @@ function exportCsv(){
 function printReport(){
   const d=state.date;const rdate=DATA.report.find(r=>r.date===d);
   const rows=rdate?rdate.items.map((it,i)=>{const sd=DATA.slots[it.slot-1];return `<tr><td>${i+1}</td><td>${it.slot}${it.slotEnd!==it.slot?'–'+it.slotEnd:''}</td><td>${sd.start}–${DATA.slots[it.slotEnd-1].end}</td><td>${it.subject}</td><td>${it.className}</td><td>${it.absent}</td><td>${it.subName||'Belum ditugaskan'}</td><td>${it.note||''}</td></tr>`;}).join(''):'';
-  document.getElementById('printArea').innerHTML=`<div class="lh"><div class="logo">LOGO<br>SEKOLAH</div><div class="lhc"><h1>${DATA.schoolProfile.name}</h1><p>${DATA.schoolProfile.address}</p><p>Tel: ${DATA.schoolProfile.phone}</p></div><div class="logo">LOGO<br>SEKOLAH</div></div>
+  document.getElementById('printArea').innerHTML=`<div class="lh"><img class="logo" src="/images/logo-sekolah.png" alt="Logo sekolah"><div class="lhc"><h1>${DATA.schoolProfile.name}</h1><p>${DATA.schoolProfile.address}</p><p>Tel: ${DATA.schoolProfile.phone}</p></div></div>
     <div class="ptitle"><h2>JADUAL WAKTU GANTI GURU</h2><p>Tarikh: ${fmtDate(d)} (${dayLabelForDate(d)})</p><p style="font-size:9px">Berdasarkan jadual rasmi 14 Okt 2026</p></div>
     <table><thead><tr><th>Bil</th><th>Slot</th><th>Masa</th><th>Subjek</th><th>Kelas</th><th>Guru TH</th><th>Guru Ganti</th><th>Catatan</th></tr></thead><tbody>${rows}</tbody></table>
     <div class="sig"><div><p>Disediakan oleh,</p><div class="line"></div><p>(JK JADUAL WAKTU)</p></div><div><p>Disahkan oleh,</p><div class="line"></div><p>(GURU BESAR / PENOLONG KANAN)</p></div></div>`;
