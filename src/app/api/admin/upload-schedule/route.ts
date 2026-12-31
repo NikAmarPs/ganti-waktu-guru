@@ -32,81 +32,81 @@ function clean(value: unknown): string {
 
 function parseWorkbook(buffer: Buffer) {
   const workbook = XLSX.read(buffer, { type: 'buffer', cellDates: false })
-  const blockSheet = workbook.Sheets['Semua Blok']
-  if (!blockSheet) throw new Error('Helaian "Semua Blok" tidak ditemui.')
-
-  const blockRows = XLSX.utils.sheet_to_json<unknown[]>(blockSheet, { header: 1, defval: '' })
-  const header = (blockRows[0] || []).map(clean)
-  const required = ['Nama Guru', 'Hari', 'Waktu mula', 'Waktu akhir', 'Subjek', 'Nama kelas']
-  const indexes = required.map((h) => header.indexOf(h))
-  if (indexes.some((i) => i < 0)) {
-    throw new Error('Struktur lajur helaian "Semua Blok" tidak sepadan dengan templat yang diperlukan.')
-  }
-
-  const blocks: Block[] = []
-  const teacherSet = new Set<string>()
-  for (const day of DAYS) {
-    const sheet = workbook.Sheets[day[0] + day.slice(1).toLowerCase()]
-    if (!sheet) throw new Error(`Helaian jadual ${day} tidak ditemui.`)
-    const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: '' })
-    for (const row of rows.slice(3)) {
-      const name = clean(row[0])
-      if (name) teacherSet.add(name)
-    }
-  }
-
-  for (const row of blockRows.slice(1)) {
-    const name = clean(row[indexes[0]])
-    if (!name) continue
-    const day = clean(row[indexes[1]]).toUpperCase()
-    const start = Number(row[indexes[2]])
-    const end = Number(row[indexes[3]])
-    const subject = clean(row[indexes[4]])
-    const className = clean(row[indexes[5]])
-    if (!DAYS.includes(day as typeof DAYS[number])) throw new Error(`Hari tidak sah untuk ${name}: ${day}`)
-    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end > SLOT_COUNT || end < start) {
-      throw new Error(`Julat waktu tidak sah untuk ${name}, ${day}: ${start}–${end}`)
-    }
-    if (!subject || !className) throw new Error(`Subjek atau kelas kosong untuk ${name}, ${day}, waktu ${start}.`)
-    teacherSet.add(name)
-    blocks.push({ teacherName: name, day, start, end, subject, className })
-  }
-  if (!teacherSet.size) throw new Error('Tiada nama guru ditemui dalam fail Excel.')
-  if (!blocks.length) throw new Error('Tiada blok pengajaran ditemui dalam helaian "Semua Blok".')
-
-  const teacherNames = [...teacherSet].sort((a, b) => a.localeCompare(b, 'ms'))
+  const teacherNamesSet = new Set<string>()
   const schedule = new Map<string, Cell[]>()
-  for (const name of teacherNames) {
-    for (const day of DAYS) {
+  let blockCount = 0
+
+  // Gunakan helaian jadual harian sebagai sumber utama.
+  // Setiap sel waktu menjadi satu slot berasingan; jangan gabungkan blok berbilang waktu.
+  for (const day of DAYS) {
+    const sheetName = day.charAt(0) + day.slice(1).toLowerCase()
+    const sheet = workbook.Sheets[sheetName]
+    if (!sheet) throw new Error(`Helaian jadual ${sheetName} tidak ditemui.`)
+    const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: '' })
+
+    for (const row of rows.slice(3)) {
+      const teacherName = clean(row[0])
+      if (!teacherName) continue
+      teacherNamesSet.add(teacherName)
+
       const cells: Cell[] = Array.from({ length: SLOT_COUNT }, () => ({
         type: 'free', subject: null, className: null, blockStartSlot: null,
       }))
-      if (day === 'ISNIN') cells[ASSEMBLY_SLOT - 1] = { type: 'assembly', subject: 'PERHIMPUNAN', className: null, blockStartSlot: null }
-      cells[BREAK_SLOT - 1] = { type: 'break', subject: 'REHAT', className: null, blockStartSlot: null }
-      schedule.set(name + '|' + day, cells)
+
+      for (let slot = 1; slot <= SLOT_COUNT; slot++) {
+        const raw = clean(row[slot])
+        if (!raw) continue
+        const normalized = raw.replace(/\\r/g, '').trim()
+        const parts = normalized.split('\\n').map((part) => part.trim()).filter(Boolean)
+        const upper = normalized.toUpperCase()
+
+        if (upper === 'PERHIMPUNAN') {
+          cells[slot - 1] = { type: 'assembly', subject: 'PERHIMPUNAN', className: null, blockStartSlot: null }
+          continue
+        }
+        if (upper === 'REHAT') {
+          cells[slot - 1] = { type: 'break', subject: 'REHAT', className: null, blockStartSlot: null }
+          continue
+        }
+
+        // Format sel jadual: baris pertama = subjek, baris kedua = kelas.
+        // Satu sel = satu waktu, walaupun subjek sama berulang pada waktu bersebelahan.
+        const subject = parts[0] || ''
+        const className = parts.slice(1).join(' ').trim()
+        if (!subject || !className) {
+          throw new Error(`Format sel tidak dikenali: ${teacherName}, ${day}, waktu ${slot} ("${normalized}").`)
+        }
+        cells[slot - 1] = {
+          type: 'class',
+          subject,
+          className,
+          blockStartSlot: slot,
+        }
+        blockCount++
+      }
+      schedule.set(teacherName + '|' + day, cells)
     }
   }
 
-  const occupied = new Set<string>()
-  for (const block of blocks) {
-    const cells = schedule.get(block.teacherName + '|' + block.day)
-    if (!cells) throw new Error(`Guru tidak ditemui: ${block.teacherName}`)
-    for (let slot = block.start; slot <= block.end; slot++) {
-      const key = block.teacherName + '|' + block.day + '|' + slot
-      if (occupied.has(key)) throw new Error(`Pertindihan waktu dikesan: ${block.teacherName}, ${block.day}, waktu ${slot}.`)
-      if ((block.day === 'ISNIN' && slot === ASSEMBLY_SLOT) || slot === BREAK_SLOT) {
-        throw new Error(`Blok pengajaran bertindih dengan perhimpunan/rehat: ${block.teacherName}, ${block.day}, waktu ${slot}.`)
-      }
-      occupied.add(key)
-      cells[slot - 1] = {
-        type: 'class',
-        subject: block.subject,
-        className: block.className,
-        blockStartSlot: block.start,
+  const teacherNames = [...teacherNamesSet].sort((a, b) => a.localeCompare(b, 'ms'))
+  if (!teacherNames.length) throw new Error('Tiada nama guru ditemui dalam helaian jadual harian.')
+  if (!blockCount) throw new Error('Tiada blok pengajaran ditemui dalam helaian jadual harian.')
+
+  // Pastikan semua guru mempunyai baris jadual untuk setiap hari.
+  for (const name of teacherNames) {
+    for (const day of DAYS) {
+      if (!schedule.has(name + '|' + day)) {
+        const cells: Cell[] = Array.from({ length: SLOT_COUNT }, () => ({
+          type: 'free', subject: null, className: null, blockStartSlot: null,
+        }))
+        if (day === 'ISNIN') cells[0] = { type: 'assembly', subject: 'PERHIMPUNAN', className: null, blockStartSlot: null }
+        cells[4] = { type: 'break', subject: 'REHAT', className: null, blockStartSlot: null }
+        schedule.set(name + '|' + day, cells)
       }
     }
   }
-  return { teacherNames, schedule, blockCount: blocks.length }
+
+  return { teacherNames, schedule, blockCount }
 }
 
 export async function POST(req: Request) {
