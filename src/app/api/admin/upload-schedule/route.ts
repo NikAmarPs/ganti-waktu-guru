@@ -1,263 +1,226 @@
 import { NextResponse } from 'next/server'
 import { db } from '@/lib/db'
-import { writeFile, readFile, unlink, mkdir } from 'fs/promises'
-import { existsSync } from 'fs'
-import { spawn } from 'child_process'
-import path from 'path'
+import * as XLSX from 'xlsx'
 
 export const dynamic = 'force-dynamic'
+export const runtime = 'nodejs'
 
-const UPLOAD_DIR = '/home/z/my-project/upload'
-const EXTRACT_SCRIPT = '/home/z/my-project/scripts/extract_schedule.py'
-const JSON_OUTPUT = '/home/z/my-project/scripts/teacher_schedule.json'
+const DAYS = ['ISNIN', 'SELASA', 'RABU', 'KHAMIS', 'JUMAAT'] as const
+const SLOT_COUNT = 12
+const ASSEMBLY_SLOT = 1
+const BREAK_SLOT = 5
 
-interface ParsedCell {
+type Cell = {
   type: 'free' | 'assembly' | 'break' | 'class'
+  subject: string | null
+  className: string | null
+  blockStartSlot: number | null
+}
+
+type Block = {
+  teacherName: string
+  day: string
+  start: number
+  end: number
   subject: string
-  class: string
-  raw: string
-  blockStartSlot?: number | null
+  className: string
 }
 
-interface TeacherJSON {
-  name: string
-  schedule: Record<string, ParsedCell[]>
+function clean(value: unknown): string {
+  return value == null ? '' : String(value).trim()
 }
 
-interface ScheduleJSON {
-  slots: { id: number; label: string; start: string; end: string }[]
-  days: string[]
-  teachers: TeacherJSON[]
-  blockCount: number
-  teacherCount: number
-  multiSlotBlockCount?: number
-  statistics?: {
-    singleSlotClasses: number
-    multiSlotBlockStarts: number
-    continuationSlots: number
-    totalBlocks: number
-    multiSlotBlocks: number
+function parseWorkbook(buffer: Buffer) {
+  const workbook = XLSX.read(buffer, { type: 'buffer', cellDates: false })
+  const blockSheet = workbook.Sheets['Semua Blok']
+  if (!blockSheet) throw new Error('Helaian "Semua Blok" tidak ditemui.')
+
+  const blockRows = XLSX.utils.sheet_to_json<unknown[]>(blockSheet, { header: 1, defval: '' })
+  const header = (blockRows[0] || []).map(clean)
+  const required = ['Nama Guru', 'Hari', 'Waktu mula', 'Waktu akhir', 'Subjek', 'Nama kelas']
+  const indexes = required.map((h) => header.indexOf(h))
+  if (indexes.some((i) => i < 0)) {
+    throw new Error('Struktur lajur helaian "Semua Blok" tidak sepadan dengan templat yang diperlukan.')
   }
+
+  const blocks: Block[] = []
+  const teacherSet = new Set<string>()
+  for (const day of DAYS) {
+    const sheet = workbook.Sheets[day[0] + day.slice(1).toLowerCase()]
+    if (!sheet) throw new Error(`Helaian jadual ${day} tidak ditemui.`)
+    const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: '' })
+    for (const row of rows.slice(3)) {
+      const name = clean(row[0])
+      if (name) teacherSet.add(name)
+    }
+  }
+
+  for (const row of blockRows.slice(1)) {
+    const name = clean(row[indexes[0]])
+    if (!name) continue
+    const day = clean(row[indexes[1]]).toUpperCase()
+    const start = Number(row[indexes[2]])
+    const end = Number(row[indexes[3]])
+    const subject = clean(row[indexes[4]])
+    const className = clean(row[indexes[5]])
+    if (!DAYS.includes(day as typeof DAYS[number])) throw new Error(`Hari tidak sah untuk ${name}: ${day}`)
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end > SLOT_COUNT || end < start) {
+      throw new Error(`Julat waktu tidak sah untuk ${name}, ${day}: ${start}–${end}`)
+    }
+    if (!subject || !className) throw new Error(`Subjek atau kelas kosong untuk ${name}, ${day}, waktu ${start}.`)
+    teacherSet.add(name)
+    blocks.push({ teacherName: name, day, start, end, subject, className })
+  }
+  if (!teacherSet.size) throw new Error('Tiada nama guru ditemui dalam fail Excel.')
+  if (!blocks.length) throw new Error('Tiada blok pengajaran ditemui dalam helaian "Semua Blok".')
+
+  const teacherNames = [...teacherSet].sort((a, b) => a.localeCompare(b, 'ms'))
+  const schedule = new Map<string, Cell[]>()
+  for (const name of teacherNames) {
+    for (const day of DAYS) {
+      const cells: Cell[] = Array.from({ length: SLOT_COUNT }, () => ({
+        type: 'free', subject: null, className: null, blockStartSlot: null,
+      }))
+      cells[ASSEMBLY_SLOT - 1] = { type: 'assembly', subject: 'PERHIMPUNAN', className: null, blockStartSlot: null }
+      cells[BREAK_SLOT - 1] = { type: 'break', subject: 'REHAT', className: null, blockStartSlot: null }
+      schedule.set(name + '|' + day, cells)
+    }
+  }
+
+  const occupied = new Set<string>()
+  for (const block of blocks) {
+    const cells = schedule.get(block.teacherName + '|' + block.day)
+    if (!cells) throw new Error(`Guru tidak ditemui: ${block.teacherName}`)
+    for (let slot = block.start; slot <= block.end; slot++) {
+      const key = block.teacherName + '|' + block.day + '|' + slot
+      if (occupied.has(key)) throw new Error(`Pertindihan waktu dikesan: ${block.teacherName}, ${block.day}, waktu ${slot}.`)
+      if (slot === ASSEMBLY_SLOT || slot === BREAK_SLOT) {
+        throw new Error(`Blok pengajaran bertindih dengan perhimpunan/rehat: ${block.teacherName}, ${block.day}, waktu ${slot}.`)
+      }
+      occupied.add(key)
+      cells[slot - 1] = {
+        type: 'class',
+        subject: block.subject,
+        className: block.className,
+        blockStartSlot: block.start,
+      }
+    }
+  }
+  return { teacherNames, schedule, blockCount: blocks.length }
 }
 
-/**
- * POST /api/admin/upload-schedule
- * Accepts a multipart/form-data upload with an Excel file (.xlsx).
- * Calls the Python extraction script, then re-seeds the database.
- * Also saves the original file to /home/z/my-project/upload/ for reference.
- */
 export async function POST(req: Request) {
   try {
     const formData = await req.formData()
-    const file = formData.get('file') as File | null
-    if (!file) {
-      return NextResponse.json(
-        { error: 'Fail Excel (.xlsx) diperlukan.' },
-        { status: 400 },
-      )
+    const file = formData.get('file')
+    if (!(file instanceof File)) {
+      return NextResponse.json({ error: 'Fail Excel (.xlsx) diperlukan.' }, { status: 400 })
+    }
+    if (!file.name.toLowerCase().endsWith('.xlsx')) {
+      return NextResponse.json({ error: 'Fail mestilah format Excel .xlsx.' }, { status: 400 })
+    }
+    if (file.size > 15 * 1024 * 1024) {
+      return NextResponse.json({ error: 'Saiz fail melebihi had 15 MB.' }, { status: 413 })
     }
 
-    // Validate file type
-    const fileName = file.name.toLowerCase()
-    if (!fileName.endsWith('.xlsx') && !fileName.endsWith('.xls')) {
-      return NextResponse.json(
-        { error: 'Fail mestilah format Excel (.xlsx atau .xls).' },
-        { status: 400 },
-      )
-    }
+    const parsed = parseWorkbook(Buffer.from(await file.arrayBuffer()))
 
-    // Ensure upload directory exists
-    if (!existsSync(UPLOAD_DIR)) {
-      await mkdir(UPLOAD_DIR, { recursive: true })
-    }
-
-    // Save the uploaded file (overwrite any existing upload)
-    const bytes = await file.arrayBuffer()
-    const buffer = Buffer.from(bytes)
-    const savedPath = path.join(UPLOAD_DIR, file.name)
-    await writeFile(savedPath, buffer)
-
-    // Run the Python extraction script
-    // python extract_schedule.py <input_xlsx> <output_json>
-    const result = await new Promise<{ success: boolean; stderr: string; stdout: string }>(
-      (resolve) => {
-        const proc = spawn('python', [EXTRACT_SCRIPT, savedPath, JSON_OUTPUT])
-        let stdout = ''
-        let stderr = ''
-        proc.stdout.on('data', (d) => (stdout += d.toString()))
-        proc.stderr.on('data', (d) => (stderr += d.toString()))
-        proc.on('close', (code) => {
-          resolve({ success: code === 0, stderr, stdout })
-        })
-        proc.on('error', (err) => {
-          resolve({ success: false, stderr: err.message, stdout })
-        })
-      },
-    )
-
-    if (!result.success) {
-      return NextResponse.json(
-        {
-          error: 'Gagal mengekstrak data dari fail Excel.',
-          detail: result.stderr || result.stdout,
-        },
-        { status: 500 },
-      )
-    }
-
-    // Read the JSON output
-    const jsonContent = await readFile(JSON_OUTPUT, 'utf-8')
-    const json: ScheduleJSON = JSON.parse(jsonContent)
-
-    // === BACKUP absence data before re-seed ===
-    // We save all absence records + assignments keyed by teacher NAME (not ID)
-    // so we can restore them after teachers get new IDs from the re-seed.
-    const absencesToBackup = await db.absenceRecord.findMany({
-      include: {
-        teacher: true,
-        assignments: { include: { substituteTeacher: true } },
-      },
+    // Ambil sandaran ketidakhadiran dan tugasan sebelum perubahan.
+    const absences = await db.absenceRecord.findMany({
+      include: { teacher: true, assignments: { include: { substituteTeacher: true } } },
     })
-    const backupPath = path.join(UPLOAD_DIR, 'absence-backup.json')
-    const backupData = absencesToBackup.map((a) => ({
+    const backup = absences.map((a) => ({
       teacherName: a.teacher.name,
-      date: a.date.toISOString(),
+      date: a.date,
       day: a.day,
       reason: a.reason,
-      assignments: a.assignments.map((asg) => ({
-        slot: asg.slot,
-        slotEnd: asg.slotEnd,
-        subject: asg.subject,
-        className: asg.className,
-        substituteTeacherName: asg.substituteTeacher?.name || null,
-        note: asg.note,
+      status: a.status,
+      assignments: a.assignments.map((x) => ({
+        slot: x.slot, slotEnd: x.slotEnd, subject: x.subject, className: x.className,
+        substituteTeacherName: x.substituteTeacher?.name || null, note: x.note,
       })),
     }))
-    await writeFile(backupPath, JSON.stringify(backupData, null, 2), 'utf-8')
-    const backupCount = backupData.length
-    const backupAssignmentCount = backupData.reduce(
-      (sum, a) => sum + a.assignments.length,
-      0,
-    )
 
-    // Re-seed the database (clear + insert)
-    await db.substituteAssignment.deleteMany()
-    await db.absenceRecord.deleteMany()
-    await db.scheduleSlot.deleteMany()
-    await db.teacher.deleteMany()
+    const result = await db.$transaction(async (tx) => {
+      await tx.substituteAssignment.deleteMany()
+      await tx.absenceRecord.deleteMany()
+      await tx.scheduleSlot.deleteMany()
+      await tx.teacher.deleteMany()
 
-    let slotCount = 0
-    let blockStartCount = 0
+      const teacherMap = new Map<string, string>()
+      for (const name of parsed.teacherNames) {
+        const teacher = await tx.teacher.create({ data: { name } })
+        teacherMap.set(name, teacher.id)
+      }
 
-    // Build a name→id map for the new teachers (used for restore)
-    const newTeacherNameToId = new Map<string, string>()
-
-    for (const t of json.teachers) {
-      const teacher = await db.teacher.create({
-        data: { name: t.name },
-      })
-      newTeacherNameToId.set(t.name, teacher.id)
-      for (const [day, cells] of Object.entries(t.schedule)) {
-        for (let i = 0; i < cells.length; i++) {
-          const cell = cells[i]
-          if (!cell) continue
-          const slot = i + 1
-          await db.scheduleSlot.create({
-            data: {
-              teacherId: teacher.id,
-              day,
-              slot,
-              type: cell.type,
-              subject: cell.subject || null,
-              className: cell.class || null,
-              blockStartSlot: cell.blockStartSlot ?? null,
-            },
-          })
-          slotCount++
-          if (cell.blockStartSlot === slot) blockStartCount++
+      const slotRows: Array<{
+        teacherId: string; day: string; slot: number; type: string;
+        subject: string | null; className: string | null; blockStartSlot: number | null
+      }> = []
+      for (const name of parsed.teacherNames) {
+        const teacherId = teacherMap.get(name)!
+        for (const day of DAYS) {
+          const cells = parsed.schedule.get(name + '|' + day)!
+          cells.forEach((cell, index) => slotRows.push({
+            teacherId, day, slot: index + 1, type: cell.type,
+            subject: cell.subject, className: cell.className, blockStartSlot: cell.blockStartSlot,
+          }))
         }
       }
-    }
+      await tx.scheduleSlot.createMany({ data: slotRows })
 
-    // Save metadata
-    await db.appMeta.upsert({
-      where: { key: 'lastSeedAt' },
-      update: { value: new Date().toISOString() },
-      create: { key: 'lastSeedAt', value: new Date().toISOString() },
-    })
-    await db.appMeta.upsert({
-      where: { key: 'sourceFile' },
-      update: { value: file.name },
-      create: { key: 'sourceFile', value: file.name },
-    })
-
-    // === RESTORE absence data after re-seed ===
-    // Re-create absence records + assignments using the name→id map.
-    // Skip any teacher whose name is not in the new teacher list (e.g., if
-    // a teacher was removed in the new Excel file, their absence records
-    // cannot be restored because the teacher no longer exists).
-    let restoredAbsenceCount = 0
-    let restoredAssignmentCount = 0
-    for (const backup of backupData) {
-      const teacherId = newTeacherNameToId.get(backup.teacherName)
-      if (!teacherId) {
-        // Teacher no longer exists in the new schedule — skip
-        continue
-      }
-      const absenceDate = new Date(backup.date)
-      const absence = await db.absenceRecord.create({
-        data: {
-          teacherId,
-          date: absenceDate,
-          day: backup.day,
-          reason: backup.reason,
-        },
-      })
-      restoredAbsenceCount++
-      for (const asg of backup.assignments) {
-        const subTeacherId = asg.substituteTeacherName
-          ? newTeacherNameToId.get(asg.substituteTeacherName)
-          : null
-        await db.substituteAssignment.create({
-          data: {
-            absenceId: absence.id,
-            slot: asg.slot,
-            slotEnd: asg.slotEnd,
-            subject: asg.subject,
-            className: asg.className,
-            substituteTeacherId: subTeacherId || null,
-            note: asg.note,
-          },
+      let restoredAbsences = 0
+      let restoredAssignments = 0
+      for (const item of backup) {
+        const teacherId = teacherMap.get(item.teacherName)
+        if (!teacherId) continue
+        const absence = await tx.absenceRecord.create({
+          data: { teacherId, date: item.date, day: item.day, reason: item.reason, status: item.status },
         })
-        restoredAssignmentCount++
+        restoredAbsences++
+        for (const asg of item.assignments) {
+          const substituteTeacherId = asg.substituteTeacherName
+            ? teacherMap.get(asg.substituteTeacherName) || null : null
+          await tx.substituteAssignment.create({
+            data: {
+              absenceId: absence.id, slot: asg.slot, slotEnd: asg.slotEnd,
+              subject: asg.subject, className: asg.className,
+              substituteTeacherId, note: asg.note,
+            },
+          })
+          restoredAssignments++
+        }
       }
-    }
+
+      const now = new Date().toISOString()
+      await tx.appMeta.upsert({
+        where: { key: 'lastSeedAt' }, update: { value: now },
+        create: { key: 'lastSeedAt', value: now },
+      })
+      await tx.appMeta.upsert({
+        where: { key: 'sourceFile' }, update: { value: file.name },
+        create: { key: 'sourceFile', value: file.name },
+      })
+      return { slotCount: slotRows.length, restoredAbsences, restoredAssignments }
+    }, { timeout: 120000 })
 
     return NextResponse.json({
       success: true,
       fileName: file.name,
       statistics: {
-        teacherCount: json.teacherCount,
-        slotCount,
-        blockStartCount,
-        multiSlotBlocks: json.statistics?.multiSlotBlocks || 0,
-        singleSlotClasses: json.statistics?.singleSlotClasses || 0,
-        continuationSlots: json.statistics?.continuationSlots || 0,
-        // Backup/restore info
-        backedUpAbsences: backupCount,
-        backedUpAssignments: backupAssignmentCount,
-        restoredAbsences: restoredAbsenceCount,
-        restoredAssignments: restoredAssignmentCount,
+        teacherCount: parsed.teacherNames.length,
+        blockCount: parsed.blockCount,
+        slotCount: result.slotCount,
+        backedUpAbsences: backup.length,
+        restoredAbsences: result.restoredAbsences,
+        restoredAssignments: result.restoredAssignments,
       },
-      message: `Database berjaya dikemaskini. ${json.teacherCount} guru dan ${slotCount} slot dimuatkan. Data ketidakhadiran dipulihkan: ${restoredAbsenceCount}/${backupCount} rekod, ${restoredAssignmentCount}/${backupAssignmentCount} tugasan guru ganti.`,
+      message: `Database berjaya dikemaskini. ${parsed.teacherNames.length} guru, ${parsed.blockCount} blok pengajaran dan ${result.slotCount} slot dimuatkan. ${result.restoredAbsences}/${backup.length} rekod ketidakhadiran dipulihkan.`,
     })
   } catch (err) {
-    return NextResponse.json(
-      {
-        error: 'Ralat semasa memproses fail.',
-        detail: err instanceof Error ? err.message : String(err),
-      },
-      { status: 500 },
-    )
+    return NextResponse.json({
+      error: 'Ralat semasa memproses fail Excel.',
+      detail: err instanceof Error ? err.message : String(err),
+    }, { status: 500 })
   }
 }
