@@ -81,7 +81,7 @@ function parseWorkbook(buffer: Buffer) {
       const cells: Cell[] = Array.from({ length: SLOT_COUNT }, () => ({
         type: 'free', subject: null, className: null, blockStartSlot: null,
       }))
-      cells[ASSEMBLY_SLOT - 1] = { type: 'assembly', subject: 'PERHIMPUNAN', className: null, blockStartSlot: null }
+      if (day === 'ISNIN') cells[ASSEMBLY_SLOT - 1] = { type: 'assembly', subject: 'PERHIMPUNAN', className: null, blockStartSlot: null }
       cells[BREAK_SLOT - 1] = { type: 'break', subject: 'REHAT', className: null, blockStartSlot: null }
       schedule.set(name + '|' + day, cells)
     }
@@ -94,7 +94,7 @@ function parseWorkbook(buffer: Buffer) {
     for (let slot = block.start; slot <= block.end; slot++) {
       const key = block.teacherName + '|' + block.day + '|' + slot
       if (occupied.has(key)) throw new Error(`Pertindihan waktu dikesan: ${block.teacherName}, ${block.day}, waktu ${slot}.`)
-      if (slot === ASSEMBLY_SLOT || slot === BREAK_SLOT) {
+      if ((block.day === 'ISNIN' && slot === ASSEMBLY_SLOT) || slot === BREAK_SLOT) {
         throw new Error(`Blok pengajaran bertindih dengan perhimpunan/rehat: ${block.teacherName}, ${block.day}, waktu ${slot}.`)
       }
       occupied.add(key)
